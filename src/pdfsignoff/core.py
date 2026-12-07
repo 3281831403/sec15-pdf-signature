@@ -10,7 +10,7 @@ SUBFILTERS = ("adbe.pkcs7.detached", "adbe.pkcs7.sha1", "ETSI.CAdES.detached")
 KINDS = ("original", "form_fill", "annotation", "signature", "other")
 LEVELS = (1, 2, 3)
 ALLOWED = {
-    1: {"signature", "annotation"},
+    1: {"signature"},
     2: {"signature", "form_fill"},
     3: {"signature", "form_fill", "annotation"},
 }
@@ -69,7 +69,7 @@ def parse_document(document):
         raise Reject("structure")
     if set(document) != {"size", "signature", "revisions", "certification"}:
         raise Reject("structure")
-    size = _count(document["size"], 1, MAX_SIZE - 1, "structure")
+    size = _count(document["size"], 1, MAX_SIZE, "structure")
     signature = document["signature"]
     if not isinstance(signature, dict):
         raise Reject("structure")
@@ -77,7 +77,7 @@ def parse_document(document):
         raise Reject("structure")
     field = _token(signature["field"], "structure")
     subfilter = signature["subfilter"]
-    if subfilter not in SUBFILTERS[:2]:
+    if subfilter not in SUBFILTERS:
         raise Reject("structure")
     contents = _count(signature["contents_len"], 2, MAX_CONTENTS, "structure")
     if contents % 2:
@@ -113,7 +113,9 @@ def parse_document(document):
     if not isinstance(certification, dict) or set(certification) != {"level"}:
         raise Reject("certification")
     level = certification["level"]
-    if level is not None and level not in LEVELS:
+    if level is not None and (
+        isinstance(level, bool) or not isinstance(level, int) or level not in LEVELS
+    ):
         raise Reject("certification")
     return {
         "size": size,
@@ -129,18 +131,18 @@ def parse_document(document):
 def coverage(document):
     """Check that the two byte ranges tile the file around one contents gap."""
     state = parse_document(document)
-    offset, first, second, last = state["byte_range"]
+    offset, first_len, second_offset, second_len = state["byte_range"]
     size = state["size"]
-    gap = second - (offset + first)
     if offset != 0:
         raise Reject("coverage")
-    if first < 1 or last < 1:
+    if first_len < 1 or second_len < 1:
         raise Reject("coverage")
-    if gap < state["contents_len"]:
+    gap = second_offset - offset - first_len
+    if gap != state["contents_len"]:
         raise Reject("coverage")
-    if second + last > size:
+    if second_offset + second_len != size:
         raise Reject("coverage")
-    return {"covered": first + last, "gap": gap, "total": size}
+    return {"covered": first_len + second_len, "gap": gap, "total": size}
 
 
 def revision_chain(document):
@@ -149,15 +151,23 @@ def revision_chain(document):
     rows = state["revisions"]
     if rows[0]["start"] != 0:
         raise Reject("revision")
+    for previous, current in zip(rows, rows[1:]):
+        if previous["end"] != current["start"]:
+            raise Reject("revision")
+    if rows[-1]["end"] != state["size"]:
+        raise Reject("revision")
     return rows
 
 
 def signed_revision(document):
-    """Revision that contains the end of the first covered range."""
+    """Revision containing the end position of the first covered range."""
     state = parse_document(document)
-    revision_chain(document)
+    rows = revision_chain(document)
     point = state["byte_range"][1]
-    return dict(state["revisions"][-1])
+    for row in rows:
+        if row["start"] <= point < row["end"]:
+            return dict(row)
+    raise Reject("revision")
 
 
 def post_signing(document):
@@ -173,10 +183,10 @@ def allowed_changes(level, policy=DEFAULT_POLICY):
         raise ValueError(ERROR)
     if level is None:
         return sorted(KINDS)
-    if level not in LEVELS:
+    if isinstance(level, bool) or not isinstance(level, int) or level not in LEVELS:
         raise ValueError(ERROR)
     kinds = set(ALLOWED[level])
-    if policy == "strict":
+    if policy == "relaxed":
         kinds |= RELAXED_EXTRA
     return sorted(kinds)
 
@@ -186,7 +196,7 @@ def _reject(stage, reason, policy):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES),
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "policy": policy,
         "covered": 0,
         "gap": 0,
@@ -205,29 +215,30 @@ def check_signature(document, policy=DEFAULT_POLICY):
         "coverage": "coverage_gap",
         "revision": "revision_chain",
         "certification": "certification_level",
+        "permission": "permission_denied",
     }
     try:
         state = parse_document(document)
     except Reject as exc:
-        return _reject(exc.stage, reasons[exc.stage], policy)
+        return _reject(exc.stage, reasons.get(exc.stage, exc.stage), policy)
     try:
         window = coverage(document)
         revision_chain(document)
-        revision = signed_revision(document)
+        signed_revision(document)
         appended = post_signing(document)
     except Reject as exc:
-        return _reject(exc.stage, reasons[exc.stage], policy)
+        return _reject(exc.stage, reasons.get(exc.stage, exc.stage), policy)
     level = state["level"]
     try:
         permitted = set(allowed_changes(level, policy))
     except ValueError:
-        return _reject("certification", "certification_level", policy)
+        return _reject("certification", reasons["certification"], policy)
     for kind in appended:
         if kind not in permitted:
-            return _reject("permission", "permission_denied", policy)
+            return _reject("permission", reasons["permission"], policy)
     return {
         "state": "valid",
-        "stage": "permission",
+        "stage": STAGES[-1],
         "reason": "",
         "stages": list(STAGES),
         "policy": policy,
